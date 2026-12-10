@@ -10,8 +10,10 @@ An offline-first, framework-free progressive web app (PWA) for logging gym worko
 - Exercise library with search, images and muscle target tags
 - Last-session hints when picking exercises (previous weight/reps pre-filled)
 - Progress analytics: best weight per session with day/month/year grouping, drawn on a canvas graph plus a history table
-- JSON export/import backup with validation
-- Fully offline: IndexedDB storage + service worker caching + installable via web app manifest
+- JSON export/import backup: every record is checked before anything is written, and an import is all-or-nothing
+- Picks up where you left off: the open screen and any unfinished workout survive closing or reloading the app
+- "Workout in progress" notification that stays until you end or discard the workout (needs notification permission)
+- Works offline: IndexedDB storage + service worker caching + installable via web app manifest (the Google Fonts are not cached, so offline it uses system fonts)
 
 ## Tech
 
@@ -30,9 +32,9 @@ It's a static site — no build step.
    ```
 
 2. Open the URL in your browser (e.g. `http://localhost:8000`).
-3. To install as an app on your phone: open the deployed URL in Chrome → menu → "Add to Home screen".
+3. To install as an app on your phone: open the site (for example its GitHub Pages URL) in Chrome → menu → "Add to Home screen".
 
-
+To ship an update, bump `CACHE_NAME` in `sw.js`. Saved data lives in IndexedDB and is kept across updates.
 
 ## Project structure
 
@@ -40,7 +42,8 @@ It's a static site — no build step.
 | --- | --- |
 | `index.html` | all app screens (home, workout, picker, exercise form, finalize, analytics) |
 | `style.css` | dark theme, layout, animations |
-| `app.js` | all logic: IndexedDB layer, navigation, rendering, analytics pipeline, export/import |
-| `sw.js` | service worker: pre-caches the app shell for offline use |
+| `app.js` | all logic: IndexedDB layer, session resume, navigation, rendering, analytics pipeline, export/import |
+| `fx.js` | visual effects only: tap ripples, list stagger, page transitions |
+| `sw.js` | service worker: pre-caches the app shell for offline use, keeps the workout notification up |
 | `manifest.json` | PWA install metadata (name, icons, theme, standalone mode) |
 | `icons/` | app icons (192, 512, maskable, apple touch icon) |

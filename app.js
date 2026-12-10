@@ -2,7 +2,6 @@
    Workout Tracker — vanilla JS, IndexedDB storage, offline/local.
    ============================================================ */
 
-// database layer: opens + versioned stores
 /* ---------------- IndexedDB layer ---------------- */
 
 const DB_NAME = 'workoutTrackerDB';
@@ -63,7 +62,6 @@ function dbPut(storeName, obj) {
   });
 }
 
-// shared in-memory app state
 /* ---------------- App state ---------------- */
 
 const state = {
@@ -72,13 +70,178 @@ const state = {
   tempImageData: null,        // compressed dataURL for exercise being created/edited, before save
   analyticsExerciseId: null,
   analyticsGranularity: 'day',
+  workoutStartedAt: null,     // ms timestamp the open workout was started/opened, for the notification
+  exerciseDraft: null,        // restored {name, muscle} for the exercise form, consumed by renderNewExercise
   exercisesCache: [],
   workoutsCache: []
 };
 
+/* ---------------- Session (resume where you left off) ---------------- */
+// localStorage, not IndexedDB: no DB_VERSION bump, so saved workouts/exercises are never touched
+const SESSION_KEY = 'workoutTrackerSession';
+let currentView = 'home';
+let restored = false;     // nothing is saved or synced until the saved session has been read back
+let lastWritten = null;   // what this tab last saved, to notice when another tab saved after it
+
+function saveSession() {
+  if (!restored) return;
+  const s = {
+    view: currentView,
+    currentWorkout: state.currentWorkout,
+    workoutStartedAt: state.workoutStartedAt,
+    editingLibraryExerciseId: state.editingLibraryExerciseId,
+    tempImageData: state.tempImageData,
+    analyticsExerciseId: state.analyticsExerciseId,
+    analyticsGranularity: state.analyticsGranularity
+  };
+  if (currentView === 'newExercise') {
+    s.exerciseDraft = {
+      name: document.getElementById('exerciseNameInput').value,
+      muscle: document.getElementById('exerciseMuscleInput').value
+    };
+  }
+  const write = () => {
+    const str = JSON.stringify(s);
+    localStorage.setItem(SESSION_KEY, str);
+    lastWritten = str;
+  };
+  try {
+    write();
+  } catch (err) {
+    // storage full: the image draft is the only big part, keep the workout without it
+    try {
+      s.tempImageData = null;
+      write();
+    } catch (err2) {
+      console.warn('Could not save session', err2);
+    }
+  }
+}
+
+function loadSession() {
+  try {
+    lastWritten = localStorage.getItem(SESSION_KEY);
+    return JSON.parse(lastWritten) || {};
+  } catch (err) {
+    return {};
+  }
+}
+
+// restores saved state and returns the view to open, falling back when what it needs is gone
+function restoreSession() {
+  const s = loadSession();
+  const w = s.currentWorkout;
+  // full shape check: a malformed saved workout would otherwise crash every render, on every reload
+  const validWorkout = w && typeof w === 'object' && typeof w.name === 'string' && Array.isArray(w.exercises) &&
+    w.exercises.every(we => we && typeof we === 'object' && Array.isArray(we.sets) &&
+      we.sets.every(s => s && typeof s === 'object'));
+  if (validWorkout) {
+    state.currentWorkout = w;
+    state.workoutStartedAt = Number(s.workoutStartedAt) || Date.now();
+  }
+  if (['day', 'month', 'year'].includes(s.analyticsGranularity)) state.analyticsGranularity = s.analyticsGranularity;
+  document.querySelectorAll('.gran-btn').forEach(b => b.classList.toggle('active', b.dataset.gran === state.analyticsGranularity));
+
+  let view = views.includes(s.view) ? s.view : 'home';
+  const live = id => { const ex = getExerciseById(id); return ex && !ex.deleted; };
+
+  const workoutViews = ['workout', 'exercisePicker', 'newExercise', 'finalize'];
+  if (workoutViews.includes(view) && !state.currentWorkout) view = 'home';
+  // an open workout always wins, so it can never be hidden behind home and replaced by "Start Workout"
+  if (!workoutViews.includes(view) && state.currentWorkout) view = 'workout';
+  if (view === 'newExercise') {
+    if (s.editingLibraryExerciseId != null && !live(s.editingLibraryExerciseId)) {
+      view = 'exercisePicker';
+    } else {
+      state.editingLibraryExerciseId = s.editingLibraryExerciseId ?? null;
+      // no saved image (or it was dropped when storage was full): keep the exercise's own image, so
+      // Submit cannot erase it (the form has no "remove image" action, so null never means "removed")
+      const own = state.editingLibraryExerciseId != null ? getExerciseById(state.editingLibraryExerciseId).image : null;
+      state.tempImageData = typeof s.tempImageData === 'string' ? s.tempImageData : (own || null);
+      if (s.exerciseDraft) state.exerciseDraft = s.exerciseDraft;
+    }
+  }
+  if (view === 'analyticsDetail') {
+    if (live(s.analyticsExerciseId)) state.analyticsExerciseId = s.analyticsExerciseId;
+    else view = 'analyticsList';
+  }
+  restored = true;
+  return view;
+}
+
+// typed values are kept in state by each field's own handler first; this runs after (bubbling)
+document.addEventListener('input', saveSession);
+document.addEventListener('visibilitychange', async () => {
+  if (!restored) return;
+  if (document.visibilityState === 'hidden') return saveSession();
+  // another tab/window of the app saved since we last did: adopt its state instead of overwriting it
+  if (localStorage.getItem(SESSION_KEY) !== lastWritten) {
+    Object.assign(state, { currentWorkout: null, workoutStartedAt: null, editingLibraryExerciseId: null, tempImageData: null });
+    restored = false; // no saves while reloading: the stored session is the one being adopted
+    await refreshExercisesCache(); // the other tab may have created exercises this one has not seen
+    navigate(restoreSession());
+  } else {
+    syncWorkoutNotification(); // bring it back if it was dismissed while away
+  }
+});
+window.addEventListener('pagehide', saveSession);
+
+/* ---------------- Workout-in-progress notification ---------------- */
+// the web cannot make an undismissable notification, so the service worker re-shows it when
+// it is swiped away while this flag exists (see sw.js); the flag is removed when the workout ends
+const NOTIF_TAG = 'workout-in-progress';
+const FLAG_CACHE = 'workout-tracker-flags';
+const FLAG_URL = './__workout-active';
+let notifQueue = Promise.resolve();
+
+// serialized so a slow "show" can never land after the "close" that ends the workout
+function syncWorkoutNotification() {
+  if (!restored) return notifQueue;
+  notifQueue = notifQueue.then(doSyncWorkoutNotification).catch(err => console.warn('Notification sync failed', err));
+  return notifQueue;
+}
+
+// call from a tap: browsers only allow the permission prompt there
+function askNotificationPermission() {
+  if (!('Notification' in window) || Notification.permission !== 'default') return;
+  // Promise.resolve: old Safari returns undefined instead of a promise
+  Promise.resolve(Notification.requestPermission()).then(syncWorkoutNotification, () => {});
+}
+
+async function doSyncWorkoutNotification() {
+  if (!('serviceWorker' in navigator) || !('caches' in window)) return;
+  const w = state.currentWorkout;
+  const flags = await caches.open(FLAG_CACHE);
+  if (w) await flags.put(FLAG_URL, new Response('1'));
+  else await flags.delete(FLAG_URL);
+
+  const reg = await navigator.serviceWorker.getRegistration();
+  if (!reg) return;
+  if (!w) {
+    (await reg.getNotifications({ tag: NOTIF_TAG })).forEach(n => n.close());
+    return;
+  }
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const started = new Date(state.workoutStartedAt || Date.now());
+  const time = started.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const body = `${w.name || 'Workout'} · started ${time}`;
+  // re-showing an identical one can pop the banner again on every screen change
+  if ((await reg.getNotifications({ tag: NOTIF_TAG })).some(n => n.body === body)) return;
+  await reg.showNotification('Workout in progress', {
+    tag: NOTIF_TAG,
+    body,
+    icon: 'icons/icon-192.png',
+    requireInteraction: true,
+    silent: true,
+    timestamp: started.getTime()
+  });
+}
+
+// local date: toISOString() is UTC and gives yesterday/tomorrow near midnight
 function todayStr() {
   const d = new Date();
-  return d.toISOString().slice(0, 10);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 async function refreshExercisesCache() {
@@ -96,12 +259,13 @@ function getExerciseById(id) {
   return state.exercisesCache.find(e => e.id === id);
 }
 
-// single-page navigation between views
 /* ---------------- Navigation ---------------- */
 
 const views = ['home', 'workout', 'exercisePicker', 'newExercise', 'finalize', 'analyticsList', 'analyticsDetail'];
 
 async function navigate(name) {
+  currentView = name;
+  saveSession(); // now, not only after the render awaits below: a kill in between must not resurrect old state
   views.forEach(v => document.getElementById('view-' + v).classList.remove('active'));
   const target = document.getElementById('view-' + name);
   target.classList.add('active');
@@ -117,9 +281,10 @@ async function navigate(name) {
   if (name === 'finalize') renderFinalize();
   if (name === 'analyticsList') await renderAnalyticsList();
   if (name === 'analyticsDetail') await renderAnalyticsDetail();
+  saveSession();
+  syncWorkoutNotification();
 }
 
-// reusable inline svg icons
 /* ---------------- Icons (small inline helpers) ---------------- */
 
 const ICON_PLACEHOLDER = `<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1" stroke-width="1.5" fill="none"/><circle cx="8.5" cy="10.5" r="1.5"/><path d="M21 15l-5-5-9 9" stroke-width="1.5" fill="none"/></svg>`;
@@ -127,7 +292,6 @@ const ICON_PENCIL = `<svg viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19l-
 const ICON_TRASH = `<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-9 0 1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const ICON_X = `<svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M18 6l-6 6 6 6" stroke-width="1.5"/></svg>`;
 
-// home: render list of saved workouts
 /* ============================================================
    HOME
    ============================================================ */
@@ -143,13 +307,13 @@ async function renderHome() {
   }
 
   listEl.innerHTML = sorted.map(w => `
-    <div class="workout-row" data-id="${w.id}">
+    <div class="workout-row" data-id="${escapeHtml(w.id)}">
       <div class="row-thumb">${ICON_PLACEHOLDER}</div>
       <div class="row-main">
         <div class="row-title">${escapeHtml(w.name || 'Workout')}</div>
-        <div class="row-sub">${formatDateDisplay(w.date)}</div>
+        <div class="row-sub">${escapeHtml(formatDateDisplay(w.date))}</div>
       </div>
-      <button class="row-edit" data-edit-workout="${w.id}">${ICON_PENCIL}</button>
+      <button class="row-edit" data-edit-workout="${escapeHtml(w.id)}">${ICON_PENCIL}</button>
     </div>
   `).join('');
 
@@ -159,6 +323,8 @@ async function renderHome() {
       const id = Number(btn.getAttribute('data-edit-workout'));
       const w = await dbGet('workouts', id);
       state.currentWorkout = JSON.parse(JSON.stringify(w));
+      state.workoutStartedAt = Date.now();
+      askNotificationPermission();
       await refreshExercisesCache();
       navigate('workout');
     });
@@ -167,6 +333,8 @@ async function renderHome() {
 
 document.getElementById('btnStartWorkout').addEventListener('click', () => {
   state.currentWorkout = { id: null, name: '', date: todayStr(), exercises: [] };
+  state.workoutStartedAt = Date.now();
+  askNotificationPermission();
   navigate('workout');
 });
 
@@ -178,12 +346,12 @@ document.querySelectorAll('.nav-btn').forEach(btn => {
   });
 });
 
-// workout screen: render exercises, bind set inputs
 /* ============================================================
-   WORKOUT IN PROGRESS (screens 4 + 5)
+   WORKOUT IN PROGRESS
    ============================================================ */
 
 function renderWorkout() {
+  saveSession(); // every set/exercise add or remove re-renders through here
   const w = state.currentWorkout;
   document.getElementById('workoutTopTitle').textContent = w.name || 'Workout';
   const listEl = document.getElementById('workoutExerciseList');
@@ -196,12 +364,12 @@ function renderWorkout() {
   listEl.innerHTML = w.exercises.map((we, exIdx) => {
     const ex = getExerciseById(we.exerciseId);
     const name = ex ? ex.name : '(deleted exercise)';
-    const img = ex && ex.image ? `<img src="${ex.image}">` : ICON_PLACEHOLDER;
+    const img = ex && ex.image ? `<img src="${escapeHtml(ex.image)}">` : ICON_PLACEHOLDER;
     const setsHtml = we.sets.map((s, setIdx) => `
       <div class="set-row">
         <span class="set-label">${setIdx + 1}</span>
-        <input type="number" inputmode="decimal" placeholder="KG" value="${s.kg}" data-ex="${exIdx}" data-set="${setIdx}" data-field="kg">
-        <input type="number" inputmode="numeric" placeholder="Reps" value="${s.reps}" data-ex="${exIdx}" data-set="${setIdx}" data-field="reps">
+        <input type="number" inputmode="decimal" placeholder="KG" value="${escapeHtml(s.kg ?? '')}" data-ex="${exIdx}" data-set="${setIdx}" data-field="kg">
+        <input type="number" inputmode="numeric" placeholder="Reps" value="${escapeHtml(s.reps ?? '')}" data-ex="${exIdx}" data-set="${setIdx}" data-field="reps">
         <button class="set-remove" data-remove-set="${exIdx}:${setIdx}">${ICON_X}</button>
       </div>
     `).join('');
@@ -266,8 +434,13 @@ document.getElementById('btnAddExercise').addEventListener('click', () => {
 document.getElementById('btnDiscardWorkout').addEventListener('click', () => {
   const w = state.currentWorkout;
   const hasData = w.exercises.length > 0;
-  if (hasData && !confirm('Discard this workout? Anything entered will be lost.')) return;
+  const question = w.id != null
+    ? 'Discard your changes? The saved workout stays as it was.'
+    : 'Discard this workout? Anything entered will be lost.';
+  if (hasData && !confirm(question)) return;
   state.currentWorkout = null;
+  state.workoutStartedAt = null;
+  saveSession(); // at once: the screen change below can run a frame later (fx.js transitions)
   navigate('home');
 });
 
@@ -279,9 +452,8 @@ document.getElementById('btnFinalizeWorkout').addEventListener('click', () => {
   navigate('finalize');
 });
 
-// picker: searchable library, last-session hints
 /* ============================================================
-   EXERCISE PICKER (screen 2)
+   EXERCISE PICKER
    ============================================================ */
 
 async function renderExercisePicker() {
@@ -314,7 +486,7 @@ function lastPerformedHtml(ex) {
     const reps = (s.reps === '' || s.reps == null) ? '–' : s.reps;
     return `${kg}kg × ${reps}`;
   }).join(', ');
-  return `<div class="row-sub last-sub">Last: ${formatDateDisplay(last.date)} · ${parts}</div>`;
+  return `<div class="row-sub last-sub">Last: ${escapeHtml(formatDateDisplay(last.date))} · ${escapeHtml(parts)}</div>`;
 }
 
 function renderExercisePickerList(filter) {
@@ -331,15 +503,15 @@ function renderExercisePickerList(filter) {
   }
 
   listEl.innerHTML = items.map(ex => `
-    <div class="picker-row" data-select-id="${ex.id}">
-      <div class="row-thumb">${ex.image ? `<img src="${ex.image}">` : ICON_PLACEHOLDER}</div>
+    <div class="picker-row" data-select-id="${escapeHtml(ex.id)}">
+      <div class="row-thumb">${ex.image ? `<img src="${escapeHtml(ex.image)}">` : ICON_PLACEHOLDER}</div>
       <div class="row-main">
         <div class="row-title">${escapeHtml(ex.name)}</div>
         <div class="row-sub">${escapeHtml(ex.muscle || '')}</div>
         ${lastPerformedHtml(ex)}
       </div>
-      <button class="row-edit" data-edit-id="${ex.id}">${ICON_PENCIL}</button>
-      <button class="row-del" data-del-id="${ex.id}">${ICON_TRASH}</button>
+      <button class="row-edit" data-edit-id="${escapeHtml(ex.id)}">${ICON_PENCIL}</button>
+      <button class="row-del" data-del-id="${escapeHtml(ex.id)}">${ICON_TRASH}</button>
     </div>
   `).join('');
 
@@ -365,7 +537,7 @@ function renderExercisePickerList(filter) {
       e.stopPropagation();
       const id = Number(btn.dataset.delId);
       const ex = getExerciseById(id);
-      if (!confirm(`Delete "${ex.name}"? It will be removed everywhere it's used.`)) return;
+      if (!confirm(`Delete "${ex.name}"? It is removed from the exercise and progress lists. Past workouts still show it.`)) return;
       ex.deleted = true;
       await dbPut('exercises', ex);
       await refreshExercisesCache();
@@ -406,9 +578,8 @@ document.getElementById('btnPickerAdd').addEventListener('click', () => {
   navigate('newExercise');
 });
 
-// exercise form: name, muscle, compressed image
 /* ============================================================
-   NEW / EDIT EXERCISE (screen 3)
+   NEW / EDIT EXERCISE
    ============================================================ */
 
 function renderNewExercise() {
@@ -420,7 +591,13 @@ function renderNewExercise() {
   const preview = document.getElementById('exerciseImagePreview');
   const placeholder = document.getElementById('exerciseImagePlaceholder');
 
-  if (editing) {
+  const draft = state.exerciseDraft;
+  state.exerciseDraft = null;
+  if (draft) {
+    // resumed after a reload: keep what was typed (tempImageData was restored with it)
+    nameInput.value = draft.name || '';
+    muscleInput.value = draft.muscle || '';
+  } else if (editing) {
     const ex = getExerciseById(state.editingLibraryExerciseId);
     nameInput.value = ex.name || '';
     muscleInput.value = ex.muscle || '';
@@ -446,9 +623,17 @@ document.getElementById('exerciseImagePicker').addEventListener('click', () => {
 
 document.getElementById('exerciseImageInput').addEventListener('change', async (e) => {
   const file = e.target.files[0];
+  e.target.value = ''; // so picking the same file again still fires change
   if (!file) return;
-  const compressed = await compressImage(file, 300, 0.6);
+  let compressed;
+  try {
+    compressed = await compressImage(file, 300, 0.6);
+  } catch (err) {
+    alert('That image could not be opened. Try a JPEG or PNG.');
+    return;
+  }
   state.tempImageData = compressed;
+  saveSession();
   const preview = document.getElementById('exerciseImagePreview');
   preview.src = compressed;
   preview.style.display = 'block';
@@ -477,7 +662,7 @@ function compressImage(file, maxDim, quality) {
       URL.revokeObjectURL(url);
       resolve(canvas.toDataURL('image/jpeg', quality));
     };
-    img.onerror = reject;
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image could not be decoded')); };
     img.src = url;
   });
 }
@@ -488,33 +673,40 @@ document.getElementById('btnNewExerciseClose').addEventListener('click', () => {
   navigate('exercisePicker');
 });
 
+let savingExercise = false; // blocks a double tap from adding the exercise twice
+
 document.getElementById('btnSubmitExercise').addEventListener('click', async () => {
+  if (savingExercise) return;
   const name = document.getElementById('exerciseNameInput').value.trim();
   const muscle = document.getElementById('exerciseMuscleInput').value.trim();
   if (!name) { alert('Give the exercise a name.'); return; }
 
-  if (state.editingLibraryExerciseId != null) {
-    const ex = getExerciseById(state.editingLibraryExerciseId);
-    ex.name = name;
-    ex.muscle = muscle;
-    ex.image = state.tempImageData || null;
-    await dbPut('exercises', ex);
-  } else {
-    await dbAdd('exercises', {
-      name, muscle,
-      image: state.tempImageData || null,
-      deleted: false,
-      createdAt: new Date().toISOString()
-    });
+  savingExercise = true;
+  try {
+    if (state.editingLibraryExerciseId != null) {
+      const ex = { ...getExerciseById(state.editingLibraryExerciseId), name, muscle, image: state.tempImageData || null };
+      await dbPut('exercises', ex);
+    } else {
+      await dbAdd('exercises', {
+        name, muscle,
+        image: state.tempImageData || null,
+        deleted: false,
+        createdAt: new Date().toISOString()
+      });
+    }
+  } catch (err) {
+    alert('Could not save the exercise: ' + (err && err.message));
+    return;
+  } finally {
+    savingExercise = false;
   }
   state.editingLibraryExerciseId = null;
   state.tempImageData = null;
   navigate('exercisePicker');
 });
 
-// save or update the workout record
 /* ============================================================
-   FINALIZE WORKOUT (screen 6)
+   FINALIZE WORKOUT
    ============================================================ */
 
 function renderFinalize() {
@@ -531,37 +723,56 @@ document.getElementById('finalizeDateInput').addEventListener('input', (e) => {
 
 document.getElementById('btnFinalizeBack').addEventListener('click', () => navigate('workout'));
 
+let savingWorkout = false; // blocks a second tap while the first save is still running
+
 document.getElementById('btnEndWorkout').addEventListener('click', async () => {
   const w = state.currentWorkout;
-  if (!w.name.trim()) w.name = 'Workout';
-  if (!w.date) w.date = todayStr();
+  if (savingWorkout || !w) return;
 
-  // normalize numeric set values, drop fully-empty trailing sets
-  w.exercises.forEach(we => {
-    we.sets = we.sets
-      .filter(s => s.kg !== '' || s.reps !== '')
-      .map(s => ({ kg: s.kg === '' ? null : Number(s.kg), reps: s.reps === '' ? null : Number(s.reps) }));
-    if (we.sets.length === 0) we.sets.push({ kg: null, reps: null });
-  });
+  // empty is '' while typing and null once saved (editing a saved workout), never 0
+  const empty = v => v === '' || v == null;
+  // build the record from a copy, so a failed save leaves the open workout untouched
+  const record = {
+    ...w,
+    name: (w.name || '').trim() ? w.name : 'Workout',
+    date: w.date || todayStr(),
+    exercises: w.exercises.map(we => {
+      const sets = we.sets
+        .filter(s => !empty(s.kg) || !empty(s.reps))
+        .map(s => ({ kg: empty(s.kg) ? null : Number(s.kg), reps: empty(s.reps) ? null : Number(s.reps) }));
+      return { ...we, sets: sets.length ? sets : [{ kg: null, reps: null }] };
+    })
+  };
 
   const now = new Date().toISOString();
-  if (w.id == null) {
-    delete w.id;
-    w.createdAt = now;
-    w.updatedAt = now;
-    await dbAdd('workouts', w);
-  } else {
-    w.updatedAt = now;
-    await dbPut('workouts', w);
+  savingWorkout = true;
+  try {
+    if (record.id == null) {
+      delete record.id;
+      record.createdAt = now;
+      record.updatedAt = now;
+      await dbAdd('workouts', record);
+    } else {
+      record.updatedAt = now;
+      await dbPut('workouts', record);
+    }
+  } catch (err) {
+    alert('Could not save the workout: ' + (err && err.message) + '\nIt is still open, so nothing is lost.');
+    return;
+  } finally {
+    savingWorkout = false;
   }
 
   state.currentWorkout = null;
+  state.workoutStartedAt = null;
+  saveSession(); // at once: the screen change below can run a frame later (fx.js transitions)
+  // a tap is the right moment: Firefox shows a prompt for this, Chrome decides silently
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   navigate('home');
 });
 
-// progress: pick an exercise to inspect
 /* ============================================================
-   ANALYTICS LIST (screen 7)
+   ANALYTICS LIST
    ============================================================ */
 
 async function renderAnalyticsList() {
@@ -575,8 +786,8 @@ async function renderAnalyticsList() {
   }
 
   listEl.innerHTML = items.map(ex => `
-    <div class="picker-row" data-analytics-id="${ex.id}">
-      <div class="row-thumb">${ex.image ? `<img src="${ex.image}">` : ICON_PLACEHOLDER}</div>
+    <div class="picker-row" data-analytics-id="${escapeHtml(ex.id)}">
+      <div class="row-thumb">${ex.image ? `<img src="${escapeHtml(ex.image)}">` : ICON_PLACEHOLDER}</div>
       <div class="row-main">
         <div class="row-title">${escapeHtml(ex.name)}</div>
         <div class="row-sub">${escapeHtml(ex.muscle || '')}</div>
@@ -594,9 +805,8 @@ async function renderAnalyticsList() {
   });
 }
 
-// detail: best kg per session, grouped chart
 /* ============================================================
-   ANALYTICS DETAIL (screen 8)
+   ANALYTICS DETAIL
    ============================================================ */
 
 async function renderAnalyticsDetail() {
@@ -618,7 +828,7 @@ async function renderAnalyticsDetail() {
   // table: most recent first
   const tbody = document.getElementById('dataTableBody');
   tbody.innerHTML = [...sessions].reverse().map(s => `
-    <tr><td>${formatDateDisplay(s.date)}</td><td>${s.kg}</td></tr>
+    <tr><td>${escapeHtml(formatDateDisplay(s.date))}</td><td>${escapeHtml(s.kg)}</td></tr>
   `).join('') || '<tr><td colspan="2" class="empty-msg">No data yet</td></tr>';
 
   drawGraph(sessions, state.analyticsGranularity);
@@ -629,6 +839,7 @@ document.querySelectorAll('.gran-btn').forEach(btn => {
     document.querySelectorAll('.gran-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     state.analyticsGranularity = btn.dataset.gran;
+    saveSession();
     renderAnalyticsDetail();
   });
 });
@@ -751,7 +962,6 @@ window.addEventListener('resize', () => {
   if (detailActive) renderAnalyticsDetail();
 });
 
-// backup: full json export / validated import
 /* ============================================================
    EXPORT / IMPORT
    ============================================================ */
@@ -779,6 +989,26 @@ async function exportData() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const isId = v => Number.isInteger(v) && v > 0;
+const isNumOrNull = v => v === null || (typeof v === 'number' && Number.isFinite(v));
+const isOptString = v => v === undefined || typeof v === 'string';
+
+// the shapes this app writes (see btnSubmitExercise / btnEndWorkout)
+function isValidExercise(ex) {
+  return !!ex && typeof ex === 'object' && isId(ex.id) && typeof ex.name === 'string' &&
+    (ex.muscle === undefined || ex.muscle === null || typeof ex.muscle === 'string') &&
+    (ex.image == null || (typeof ex.image === 'string' && ex.image.startsWith('data:image/'))) &&
+    (ex.deleted === undefined || typeof ex.deleted === 'boolean') && isOptString(ex.createdAt);
+}
+
+function isValidWorkout(w) {
+  return !!w && typeof w === 'object' && isId(w.id) && typeof w.name === 'string' &&
+    typeof w.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(w.date) &&
+    isOptString(w.createdAt) && isOptString(w.updatedAt) && Array.isArray(w.exercises) &&
+    w.exercises.every(we => !!we && typeof we === 'object' && isId(we.exerciseId) && Array.isArray(we.sets) &&
+      we.sets.every(s => !!s && typeof s === 'object' && isNumOrNull(s.kg) && isNumOrNull(s.reps)));
+}
+
 async function importData(file) {
   let data;
   try {
@@ -793,14 +1023,24 @@ async function importData(file) {
     alert('That file is not a Workout Tracker backup.');
     return;
   }
-  if (!confirm(`Import ${data.exercises.length} exercises and ${data.workouts.length} workouts?\nItems with the same ID will be overwritten.`)) return;
+  // check every record before writing any: a bad file must not crash screens or inject markup
+  const bad = data.exercises.findIndex(ex => !isValidExercise(ex));
+  const badW = data.workouts.findIndex(w => !isValidWorkout(w));
+  if (bad !== -1 || badW !== -1) {
+    alert(`Import failed: ${bad !== -1 ? `exercise #${bad + 1}` : `workout #${badW + 1}`} in the file is damaged. Nothing was imported.`);
+    return;
+  }
+  if (!confirm(`Import ${data.exercises.length} exercises and ${data.workouts.length} workouts?\n` +
+    `Items with the same ID are replaced. IDs are per device, so importing another device's backup into an app that already has data can mix up exercises.`)) return;
   try {
-    for (const ex of data.exercises) {
-      if (ex && ex.id != null && typeof ex.name === 'string') await dbPut('exercises', ex);
-    }
-    for (const w of data.workouts) {
-      if (w && w.id != null && Array.isArray(w.exercises)) await dbPut('workouts', w);
-    }
+    // one transaction: all of the file is written, or none of it
+    await new Promise((resolve, reject) => {
+      const t = db.transaction(['exercises', 'workouts'], 'readwrite');
+      data.exercises.forEach(ex => t.objectStore('exercises').put(ex));
+      data.workouts.forEach(w => t.objectStore('workouts').put(w));
+      t.oncomplete = resolve;
+      t.onerror = t.onabort = () => reject(t.error || new Error('transaction aborted'));
+    });
     await refreshExercisesCache();
     await refreshWorkoutsCache();
     alert('Import complete.');
@@ -822,7 +1062,6 @@ document.getElementById('importFileInput').addEventListener('change', async (e) 
   if (file) await importData(file);
 });
 
-// small formatting + escaping helpers
 /* ---------------- helpers ---------------- */
 
 // prevents html injection from user input
@@ -841,17 +1080,19 @@ function formatDateShort(dateStr) {
   return `${d}/${m}`;
 }
 
-// app boot: open db, show home
 /* ---------------- init ---------------- */
 
 (async function init() {
   await openDB();
   await refreshExercisesCache();
-  navigate('home');
+  navigate(restoreSession());
 })();
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('sw.js').catch(err => console.warn('SW registration failed', err));
+    navigator.serviceWorker.register('sw.js')
+      .then(() => navigator.serviceWorker.ready)
+      .then(syncWorkoutNotification) // first visit: the worker did not exist when the view first rendered
+      .catch(err => console.warn('SW registration failed', err));
   });
 }
